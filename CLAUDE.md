@@ -10,8 +10,7 @@ The board joins the WiFi and serves NMEA 0183, Signal K and plain text over TCP 
 Signal K or the PC viewer.
 
 It was split off from the sibling project `../ESP8266`, so many comments, docstrings and code
-paths still refer to the ESP8266 (D1 mini pins, `*_ESP8266/` folders). Not a git repository:
-there is no history to restore from.
+paths still refer to the ESP8266 (D1 mini pins, `*_ESP8266/` folders).
 
 ## Layout
 
@@ -27,6 +26,7 @@ there is no history to restore from.
 | `wmm.py`, `wmm2025.bin` | Magnetic variation from WMM2025 (valid 2025-2030) |
 | `secrets.py` | WiFi and NTRIP logins. Never print, copy or commit the values |
 | `NAV_ESP32-S3/pc/nav_table.py` | PC: tkinter live view of the text output |
+| `NAV_ESP32-S3/pc/deadreckoning_A.py` | PC: dead reckoning when GNSS is lost or jammed (LC29H on a serial port, heading from Signal K) |
 | `NAV_ESP32-S3/pc/text_listen.py` | PC: prints the text output in the terminal |
 | `BNO085_ESP32-S3/pc/nmea_listen.py` | PC: UDP NMEA listener with checksum check |
 | `bno085_app.py`, `lc29h_app.py` | Standalone single-sensor apps, not uploaded by `upload_nav.sh` |
@@ -53,7 +53,7 @@ python3 NAV_ESP32-S3/pc/text_listen.py [host] [port]   # default 192.168.20.89 2
   `webrepl_cfg.py` and `wmm_var.txt`. That includes `nav_error.txt`, so copy the crash log off
   the board before uploading: `mpremote connect <port> cp :nav_error.txt .`
 - A new module needed by `nav_app` must be added to `FILES`.
-- `upload_esp32.sh` uploads the weather station and does not work here: the files it needs
+- `upload_weather_station.sh` uploads the weather station and does not work here: the files it needs
   (`httppost.py`, `ema.py`, `BME280_ESP8266/`, `WEATHER_ESP8266/`) exist only in `../ESP8266`.
 - `bno085_app` and `lc29h_app` with their default settings also need `signalk.py` (and
   `httppost.py` for `bno085_app`), which are only in `../ESP8266`.
@@ -80,24 +80,27 @@ With the project root on the path, `secrets.py` shadows Python's standard `secre
 | Onboard RGB LED | 21 (unused) |
 
 The S3 has no GPIO22. Mount the BNO085 with X towards the bow and Z up. USB is native
-(`/dev/ttyACM0`), so the console keeps working next to the GNSS UART. Wiring diagrams: `Pins-EPS32-S3-M.*`.
+(`/dev/ttyACM0`), separate from the GNSS UART. Wiring diagrams: `Pins-EPS32-S3-M.*`.
 
 ## How nav_app works
 
 Module-level code initialises the hardware, then `loop()` polls everything without blocking:
 
-| TCP port | Content | Rate |
+| TCP port / USB | Content | Rate |
 |---|---|---|
 | 20220 | NMEA 0183: HDG, HDT, XDR (pitch/roll/yaw) | 10 Hz |
 | 20220 | Forwarded GNSS sentences (`GNSS_FORWARD`) | 1 Hz |
 | 20221 | Text: one summary line per second, plus event messages | 1 Hz |
+| USB | Start-up messages as text, then the same NMEA as port 20220 (`USB_NMEA`) | 10 Hz |
 | 20222 | Signal K delta, `navigation.attitude` (radians), one client only | 5 Hz |
 
 - **Variation**: computed by `wmm.py` at the GNSS position, again after moving 0.2 degrees, cached
   in `wmm_var.txt`. It fills HDG and the empty RMC fields, and enables HDT.
 - **RTK**: with `NTRIP_PROFILE = "auto"`, `ntrip.choose()` runs every minute: a Kadaster
   station within 10 km, else SAPOS VRS in Lower Saxony, else the nearest Kadaster station, with
-  hysteresis. Only VRS profiles (SAPOS) receive our position and only they use the login.
+  hysteresis. Only VRS profiles (SAPOS) receive our position and only they use the login. They
+  refuse requests without a position, so there are none without a fix. After `NTRIP_MAX_FAILURES`
+  (10) failed requests in a row NTRIP stays off until the next start.
 - **Jamming**: a band changes state after 3 equal reports in a row; warnings go out as text and `$GNTXT`.
 - **Errors**: an exception inside `loop()` is written to `nav_error.txt` and the board resets after
   5 s. Errors during initialisation (sensor missing, bad settings) are not caught: no log
@@ -115,10 +118,13 @@ Module-level code initialises the hardware, then `loop()` polls everything witho
   `bno085_app.orientation()`.
 - **Keep the loop non-blocking**: use `time.ticks_diff()` timers, no long sleeps. Known exception:
   an NTRIP connect can block for up to 5 s, plus DNS.
+- **No `print()` in `nav_app` once the loop runs**: USB carries NMEA. Use `say()` (text port) or
+  `console()`. `usb_drain()` must keep reading stdin: a full input buffer blocks Ctrl-C, and then
+  mpremote cannot stop the app.
 - **Save RAM**: reuse buffers. `ntrip.poll()` returns a memoryview that is only valid until the
   next call. Slow TCP clients lose data; nothing is queued.
 - LC29H quirks: GST is not supported by the firmware; `$PQTMEPE` must be enabled with message version 2.
-- `boot.py`, `nmea.py`, `tcpserve.py`, `wmm.py` and `ntrip.py` are currently identical to the copies in
+- `boot.py`, `nmea.py` and `wmm.py` are currently identical to the copies in
   `../ESP8266`. A fix in one usually belongs in the other; ask before editing the sibling project.
 - Style: settings as commented constants at the top of a file, `%` formatting, English comments
   that explain the reason, a header comment with purpose, wiring and usage.

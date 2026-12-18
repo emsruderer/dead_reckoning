@@ -147,6 +147,9 @@ class NTRIPClient:
         self.sock = None
         self.connected = False
         self.bytes = 0               # RTCM bytes received
+        self.failures = 0            # requests in a row that brought no RTCM data (refused, no
+                                     # answer); not counted: caster unreachable (WiFi / DNS down)
+        self._asked = False          # request sent, no RTCM data received for it yet
         self.status = "not connected"
         self._t_try = None
         self._t_data = time.ticks_ms()
@@ -172,6 +175,7 @@ class NTRIPClient:
                      % (self.mount, self.auth)).encode())
             s.settimeout(0)          # non-blocking from here on
             self.sock, self._hdr = s, b""
+            self._asked = True
             self._t_data = time.ticks_ms()
             self.status = "waiting for caster"
         except OSError as e:
@@ -187,7 +191,7 @@ class NTRIPClient:
         # watchdog: silent connection (network dropped without FIN)
         if time.ticks_diff(time.ticks_ms(), self._t_data) > self.stall_ms:
             self.status = "stalled, reconnecting"
-            self.close()
+            self._fail()
             return None
         try:
             n = self.sock.readinto(self._rx)
@@ -197,7 +201,7 @@ class NTRIPClient:
             return None
         if n == 0:                   # caster closed the connection
             self.status = "closed by caster" if self.connected else "rejected by caster"
-            self.close()
+            self._fail()
             return None
         data = memoryview(self._rx)[:n]   # fixed buffer: no new 512-byte block per read
         self._t_data = time.ticks_ms()
@@ -205,18 +209,18 @@ class NTRIPClient:
             self._hdr += bytes(data)
             if len(self._hdr) > 4096:
                 self.status = "bad answer from caster"
-                self.close()
+                self._fail()
                 return None
             if b"\r\n" not in self._hdr:
                 return None
             first = self._hdr.split(b"\r\n", 1)[0]
             if first.startswith(b"SOURCETABLE"):   # unknown mountpoint -> caster sends the table
                 self.status = "mountpoint unknown: %s" % self.mount
-                self.close()
+                self._fail()
                 return None
             if b" 200" not in first:
                 self.status = "caster says: %s" % first.decode()
-                self.close()
+                self._fail()
                 return None
             if first.startswith(b"ICY"):           # v1: no headers, data follows directly
                 data = self._hdr[len(first) + 2:]
@@ -231,6 +235,8 @@ class NTRIPClient:
             if not data:
                 return None
         self.bytes += len(data)
+        self._asked = False
+        self.failures = 0
         return data
 
     def send_gga(self, line):
@@ -241,7 +247,14 @@ class NTRIPClient:
             except OSError:
                 pass
 
+    def _fail(self):
+        """Close after a failure; count it if this request never brought any RTCM data."""
+        if self._asked:
+            self.failures += 1
+        self.close()
+
     def close(self):
+        self._asked = False
         if self.sock:
             try:
                 self.sock.close()

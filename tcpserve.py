@@ -7,6 +7,7 @@
 #   test on the PC:  nc <board-ip> 20220
 import socket
 
+log = print                             # where messages go; an app can replace it
 
 class TCPBroadcast:
     _buf = bytearray(512)                   # receive scratch, shared by all servers
@@ -35,7 +36,7 @@ class TCPBroadcast:
                 self._drop(self.clients[0])     # full: the oldest is often a dead connection
             c.setblocking(False)
             self.clients.append(c)
-            print("TCP %d: client %s connected" % (self.port, addr[0] if isinstance(addr, tuple) else addr))
+            log("TCP %d: client %s connected" % (self.port, addr[0] if isinstance(addr, tuple) else addr))
         for c in self.clients[:]:
             # Read and discard everything a client sends (e.g. Signal K writing NMEA back):
             # unread data fills the ESP8266's few network buffers and then sending stalls too.

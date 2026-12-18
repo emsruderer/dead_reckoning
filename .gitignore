@@ -1,0 +1,10 @@
+# WiFi and NTRIP logins - never commit
+secrets.py
+webrepl_cfg.py
+
+# MicroPython firmware images (download link in README.md); wmm2025.bin is needed and stays in
+ESP32_GENERIC*.bin
+
+# build output and caches
+.build/
+__pycache__/

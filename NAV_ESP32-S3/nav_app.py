@@ -3,13 +3,14 @@
 # Started by main.py (APP = "nav_app").
 #
 # Output (the board is a TCP server: on the PC  nc <board-ip> 20220  - no firewall rule needed)
-#   text      one summary line per second: console (WebREPL), TCP port 20221, optional UDP
+#   text      one summary line per second: TCP port 20221, optional UDP
+#             (and the console, if USB_NMEA is off)
 #   jamming   LC29H jamming detection ($PAIRSPF L1, $PAIRSPF5 L5): both bands in every text line,
 #             a band counts as jammed after JAM_CONFIRM_S seconds of warnings in a row (blips ignored),
 #             a warning line + $GNTXT sentence when it changes, repeated while not ok
 #   Signal K  TCP port 20222: navigation.attitude as Signal K delta JSON, 5 Hz
 #   NMEA 0183 TCP port 20220 (OpenCPN / Signal K: "TCP client" to <board-ip>:20220),
-#             optional UDP, one stream:
+#             USB serial port (ESP32, /dev/ttyACM0), optional UDP, one stream:
 #               GNSS sentences as they come (GGA, RMC, VTG, GSA, GST)  1 Hz
 #               $HCHDG magnetic heading + variation, $HCHDT true heading 10 Hz
 #             variation: WMM2025 at the GNSS position (wmm.py), also filled into the
@@ -20,7 +21,7 @@
 #   Waveshare ESP32-S3-Zero-M (all on the soldered headers; GPIO21 = onboard RGB LED, not used)
 #     BNO085  SDA -> GPIO8, SCL -> GPIO9, VIN -> 3V3, GND
 #     LC29H   TXD -> GPIO5 (ESP RX), RXD -> GPIO6 (ESP TX), VCC, GND, L1+L5 antenna
-#     USB output keeps working (native USB, the GNSS has its own UART).
+#     USB (native, the GNSS has its own UART): start-up messages as text, then NMEA 0183.
 #   ESP8266 (D1 mini)
 #     BNO085  SDA D2, SCL D1, VIN 3V3, GND
 #     LC29H   TXD -> D7, RXD -> D4, VCC, GND, L1+L5 antenna
@@ -40,6 +41,8 @@ import nmea
 PRINT_EVERY_MS = 1000
 NMEA_TCP_PORT = 20220                  # NMEA 0183 TCP server on the board (None = off)
 TEXT_TCP_PORT = 20221                  # summary lines TCP server on the board (None = off)
+USB_NMEA = True                        # ESP32: NMEA 0183 on the USB port once the app runs, instead
+                                       # of the text lines (any baud rate). False = text on USB
 SK_TCP_PORT = 20222                    # Signal K delta JSON TCP server: navigation.attitude
                                        # (Signal K has no XDR parser; connection type "Signal K",
                                        #  TCP, host <board-ip>, port 20222) (None = off)
@@ -76,6 +79,8 @@ NTRIP_PROFILE = "auto"                 # RTK corrections: "auto" = by position (
                                        #   SAPOS login: NTRIP_USER/NTRIP_PASSWORD in secrets.py
 NTRIP_SELECT_S = 60                    # "auto": check the best source every minute
 NTRIP_GGA_EVERY_S = 10                 # position to the caster, only for VRS profiles
+NTRIP_MAX_FAILURES = 10                # this many refused / unanswered requests in a row: NTRIP off
+                                       # until the next start (no WiFi does not count)
 
 ESP32 = sys.platform == "esp32"
 # pins (ESP32: Waveshare ESP32-S3-Zero-M; the S3 has no GPIO22, GPIO21 is the RGB LED)
@@ -99,13 +104,60 @@ if TEXT_UDP:
 text_tcp = None
 if TEXT_TCP_PORT:
     import tcpserve
-    text_tcp = tcpserve.TCPBroadcast(TEXT_TCP_PORT)
+    text_tcp = tcpserve.TCPBroadcast(TEXT_TCP_PORT, max_clients=4 if ESP32 else 2)
 sk_tcp = None
 if SK_TCP_PORT:
     import tcpserve
     sk_tcp = tcpserve.TCPBroadcast(SK_TCP_PORT, max_clients=1)
-if NMEA_UDP or NMEA_TCP_PORT:
-    nmea_out = nmea.NMEAOut(udp=NMEA_UDP, tcp_port=NMEA_TCP_PORT)
+USB_NMEA = USB_NMEA and ESP32
+usb_nmea_on = False                    # set when loop() starts: until then USB shows the messages
+USB_PAUSE_MS = 5000                    # no USB output for this long if the PC does not read it
+usb_retry = None                       # ticks_ms when a paused USB output may go on
+
+
+def console(line):
+    """Text on USB / WebREPL, unless the USB port carries NMEA."""
+    if not usb_nmea_on:
+        print(line)
+
+
+class NavOut(nmea.NMEAOut):
+    """NMEA output that also writes to the USB port."""
+    def send(self, *lines):
+        global usb_retry
+        super().send(*lines)
+        if not usb_nmea_on:
+            return
+        t = time.ticks_ms()
+        if usb_retry is not None and time.ticks_diff(t, usb_retry) < 0:
+            return
+        usb_retry = None
+        sys.stdout.buffer.write("".join(lines).encode())
+        # port open on the PC but nobody reads: each write blocks up to 0.5 s -> pause
+        if time.ticks_diff(time.ticks_ms(), t) > 100:
+            usb_retry = time.ticks_add(time.ticks_ms(), USB_PAUSE_MS)
+
+
+if ESP32:
+    import select
+    usb_in = select.poll()
+    usb_in.register(sys.stdin, select.POLLIN)
+
+
+def usb_drain():
+    """Throw away what the PC sends (e.g. the echo of a tty). A full input buffer would also
+    block Ctrl-C, and then mpremote / upload_nav.sh cannot stop the app."""
+    for _ in range(64):
+        if not usb_in.poll(0):
+            break
+        sys.stdin.buffer.read(1)
+
+
+if TEXT_TCP_PORT or NMEA_TCP_PORT or SK_TCP_PORT:
+    import tcpserve
+    tcpserve.log = console
+if NMEA_UDP or NMEA_TCP_PORT or USB_NMEA:
+    nmea_out = NavOut(udp=NMEA_UDP, tcp_port=NMEA_TCP_PORT)
 import network
 WLAN = network.WLAN(network.WLAN.IF_STA)
 MY_IP = WLAN.ipconfig("addr4")[0]
@@ -113,7 +165,7 @@ WIFI_CHECK_S = 15                      # reconnect the WiFi if it dropped (or fa
 
 
 def say(line):
-    print(line)
+    console(line)
     if text_tcp:
         text_tcp.send(line + "\r\n")
     if TEXT_UDP:
@@ -176,6 +228,7 @@ if JAM_DETECT:
 
 ntrip_client = None
 ntrip_name = None                      # profile / mountpoint in use
+ntrip_off = False                      # switched off after NTRIP_MAX_FAILURES
 
 
 def ntrip_use(name):
@@ -190,6 +243,23 @@ def ntrip_use(name):
                               " (sends our position)" if ntrip_client.needs_gga else ""))
 
 
+def ntrip_poll():
+    """RTCM data or None. VRS casters (SAPOS) refuse requests without a position: no new
+    request to them without a fix (an open connection is still read)."""
+    global ntrip_off
+    c = ntrip_client
+    if c.needs_gga and c.sock is None and not gnss.fix:
+        c.status = "waiting for GNSS fix"
+        return None
+    data = c.poll()
+    if c.failures >= NTRIP_MAX_FAILURES:
+        ntrip_off = True
+        say("NTRIP off until the next start: %d failed requests in a row (%s)" % (c.failures, c.status))
+        c.status = "off (%d failures)" % c.failures
+        c.close()
+    return data
+
+
 if NTRIP_PROFILE:
     import ntrip
     if NTRIP_PROFILE != "auto":
@@ -202,6 +272,8 @@ if SK_TCP_PORT:
     say("Signal K TCP server:  %s:%d (attitude)" % (MY_IP, SK_TCP_PORT))
 if TEXT_TCP_PORT:
     say("Text TCP server:      %s:%d" % (MY_IP, TEXT_TCP_PORT))
+if USB_NMEA:
+    say("NMEA 0183 on this USB port from now on, text only on the text TCP port")
 if NMEA_UDP:
     say("NMEA 0183 out: UDP %s:%d" % NMEA_UDP)
 
@@ -357,9 +429,12 @@ def loop():
     t_sel = time.ticks_add(time.ticks_ms(), -NTRIP_SELECT_S * 1000)   # choose at once
     t_wifi = time.ticks_ms()
     wifi_up = WLAN.isconnected()
-    global mem_errors
+    global mem_errors, usb_nmea_on
+    usb_nmea_on = USB_NMEA
     while True:
         try:
+            if ESP32:
+                usb_drain()
             imu.update()
             lines = gnss.poll()
             if lines:
@@ -369,7 +444,7 @@ def loop():
                     nmea_out.send(*fwd)
                 for l in lines:
                     if l[3:6] == "GGA":
-                        last_gga = l
+                        last_gga = l if gnss.fix else None     # never send an empty position
             ms = time.ticks_ms()
             if not cal_saved and imu.accuracy == 3:
                 imu.save_calibration()
@@ -377,14 +452,14 @@ def loop():
                 say("BNO085 calibration high -> saved")
             if JAM_DETECT:
                 jam_check(ms, jam_state)
-            if (NTRIP_PROFILE == "auto" and gnss.fix and gnss.lat is not None
+            if (NTRIP_PROFILE == "auto" and not ntrip_off and gnss.fix and gnss.lat is not None
                     and time.ticks_diff(ms, t_sel) >= NTRIP_SELECT_S * 1000):
                 t_sel = ms
                 name = ntrip.choose(gnss.lat, gnss.lon, ntrip_name)
                 if name != ntrip_name:
                     ntrip_use(name)
-            if ntrip_client:
-                data = ntrip_client.poll()
+            if ntrip_client and not ntrip_off:
+                data = ntrip_poll()
                 if data:
                     gnss.rtcm(data)
                 if (ntrip_client.needs_gga and last_gga
