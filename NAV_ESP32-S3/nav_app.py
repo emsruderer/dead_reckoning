@@ -210,8 +210,13 @@ def restore():
         uart8266.restore()
 
 
-RESET_CAUSES = {0: "power on", 1: "hardware watchdog", 2: "exception (crash)",
-                3: "software watchdog", 4: "soft reset", 5: "deep sleep", 6: "reset button / USB"}
+# machine.reset_cause() codes differ per port (MicroPython v1.29 ports/*/modmachine.c)
+if ESP32:      # HARD covers machine.reset() (upload_nav.sh, nav_app after an error) and a panic
+    RESET_CAUSES = {0: "unknown", 1: "power on", 2: "hard reset (machine.reset / crash)",
+                    3: "watchdog", 4: "deep sleep", 5: "soft reset"}
+else:          # ESP8266 (rst_info reason)
+    RESET_CAUSES = {0: "power on", 1: "hardware watchdog", 2: "exception (crash)",
+                    3: "software watchdog", 4: "soft reset", 5: "deep sleep", 6: "reset button / USB"}
 say("nav_app: start after %s" % RESET_CAUSES.get(machine.reset_cause(), machine.reset_cause()))
 if not ESP32:
     say("nav_app: GNSS takes over the USB UART in 3 s - follow along via WebREPL or UDP text")
