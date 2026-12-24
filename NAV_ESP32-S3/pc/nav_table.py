@@ -40,6 +40,7 @@ RE_GNSS = re.compile(r"^(.*?) (\d+) sats(?: jam (\?|L1 \S+ L5 \S+))?"
                      r"(?:\s+([-\d.]+) ([-\d.]+) ([-\d.]+) m)?"
                      r"(?: epe \+-([\d.]+) m \(h \+-([\d.]+)\))?")
 RE_SOG = re.compile(r"SOG ([\d.]+) kn COG (\d+)")
+RE_OSNMA = re.compile(r"osnma (\?|--|ok|LOST|SPOOFING)(?: (\d+) gal)?(?: diff (\d+) m)?")
 RE_NTRIP = re.compile(r"ntrip (.*) (\d+) B(?: age (\d+) s)?")
 RE_NMEA = re.compile(r"nmea (\d+) err (\d+)(?: tcp clients (\d+))?")
 RE_MEM = re.compile(r"mem (\d+) memerr (\d+)")
@@ -104,6 +105,14 @@ def parse(line):
             v["cog"] = ("%s°" % m.group(2), NORMAL)
             v["_sog"], v["_cog"] = float(m.group(1)), float(m.group(2))
             continue
+        m = RE_OSNMA.match(part)
+        if m:
+            st, sats, diff = m.groups()
+            v["osnma"] = ({"?": "off / no status", "--": "not authenticated"}.get(st, st),
+                          {"ok": GOOD, "--": WARN, "?": DIM}.get(st, BAD))
+            v["osnma_sats"] = (sats, NORMAL) if sats else ("-", DIM)
+            v["osnma_diff"] = ("%s m" % diff, BAD if st == "SPOOFING" else GOOD) if diff else ("-", DIM)
+            continue
         m = RE_NTRIP.match(part)
         if m:
             st, nbytes, age = m.groups()
@@ -144,6 +153,8 @@ LAYOUT = (
                           ("lon", "Longitude"), ("alt", "Height (MSL)"), ("epe", "Estimated error"),
                           ("sog", "Speed over ground"), ("cog", "Course over ground"))),
     ("Jamming", (("jam1", "L1"), ("jam5", "L5"))),
+    ("Spoofing (OSNMA)", (("osnma", "Authentication"), ("osnma_sats", "Authenticated sats"),
+                          ("osnma_diff", "Fix vs authenticated"))),
     ("RTK corrections (NTRIP)", (("ntrip", "Status"), ("nbytes", "Received"),
                                  ("age", "Correction age"))),
     ("Board", (("nmea", "NMEA output"), ("clients", "NMEA TCP clients"), ("mem", "Memory"),

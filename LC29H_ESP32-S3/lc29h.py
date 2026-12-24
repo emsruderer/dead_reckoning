@@ -23,6 +23,8 @@ JAM_TEXT = ("?", "ok", "WARNING", "CRITICAL")
 FIX_TEXT = ("no fix", "GNSS", "DGNSS", "PPS", "RTK fixed", "RTK float", "dead reckoning",
             "manual", "simulation")
 
+LEAP_SECONDS = 18            # GPS time - UTC (unchanged since 2017; check IERS Bulletin C)
+
 
 def checksum(body):
     c = 0
@@ -66,6 +68,10 @@ class LC29H:
         self.jam_confirm = 3         # a band changes state only after this many equal reports in a row
                                      # (1 report per second -> ~3 s; filters short blips)
         self._jam_st = [[0, 0, 0], [0, 0, 0]]   # per band (L1, L5): [confirmed, candidate, count]
+        self.nma = None              # OSNMA ($PQTMNMASTATUS): 1 authenticated, 0 not (yet), None never seen
+        self.nma_lat = self.nma_lon = None   # position computed from authenticated Galileo satellites only
+        self.nma_time = 0            # ticks_ms of the last $PQTMNMASTATUS
+        self.nma_sats = 0            # authenticated satellites in use ($GNASA)
         self.answers = []            # recent $PAIR/$PQTM replies
 
     # ---- reading ----
@@ -149,6 +155,15 @@ class LC29H:
             elif kind == "PAIRSPF5":
                 self.jam_l5 = int(f[1])
                 self._jam_update(1, self.jam_l5)
+            elif kind == "PQTMNMASTATUS" and len(f) >= 9:
+                # $PQTMNMASTATUS,<ver>,<date>,<time>,<lat>,<lon>,<alt>,<?>,<OSNMA status>,...
+                self.nma = int(f[8] or 0)
+                self.nma_lat = _f(f[4].strip())
+                self.nma_lon = _f(f[5].strip())
+                self.nma_time = time.ticks_ms()
+            elif kind == "ASA" and len(f) >= 15:
+                # like GSA: mode, fix type, 12 PRN fields (authenticated Galileo satellites in use)
+                self.nma_sats = sum(1 for x in f[3:15] if x)
             elif kind.startswith("PAIR") or kind.startswith("PQTM"):
                 self.answers = (self.answers + [line])[-5:]
         except (ValueError, IndexError):
@@ -174,6 +189,20 @@ class LC29H:
                     return a
             time.sleep_ms(20)
         return None
+
+    def ask_ok(self, body, timeout_ms=1500):
+        """Send a PQTM command and wait for its reply ("$<name>,OK..." or "$<name>,ERROR,<code>").
+        Returns (True/False, reply or None); None = no reply within the timeout."""
+        a = self.ask(body, "$%s," % body.split(",")[0], timeout_ms)
+        return (a is not None and a.split("*")[0].split(",")[1] == "OK"), a
+
+    def osnma_time_sync(self, utc, leap=LEAP_SECONDS, accuracy_s=3):
+        """Give the module the OSNMA reference time ($PQTMNMATIMESYNC): `utc` is a UTC time tuple
+        (year, month, day, hour, minute, second, ...) from a source independent of GNSS (NTP).
+        Needed after every restart of the module; accuracy below 15 s -> fast MAC (~30 s),
+        below 165 s -> slow MAC (~5 min). Returns (True/False, reply or None)."""
+        return self.ask_ok("PQTMNMATIMESYNC,W,%04d,%02d,%02d,%02d,%02d,%02d,%d,%d"
+                           % (tuple(utc[:6]) + (leap, accuracy_s)))
 
     def rtcm(self, data):
         """Pass RTCM3 correction data (from NTRIP) to the module -> RTK float / fixed."""
@@ -224,6 +253,13 @@ class LC29H:
         if not (l1 or l5):
             return "?"
         return "L1 %s L5 %s" % (JAM_TEXT[l1], JAM_TEXT[l5])
+
+    def osnma(self, max_age_ms=3000):
+        """OSNMA status: 1 authenticated, 0 not authenticated, None = no recent $PQTMNMASTATUS
+        (OSNMA off or its output not enabled)."""
+        if self.nma is None or time.ticks_diff(time.ticks_ms(), self.nma_time) > max_age_ms:
+            return None
+        return self.nma
 
     def gga_age_ms(self):
         return time.ticks_diff(time.ticks_ms(), self.updated) if self.updated else None

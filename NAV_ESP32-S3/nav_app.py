@@ -16,6 +16,13 @@
 #             variation: WMM2025 at the GNSS position (wmm.py), also filled into the
 #             empty variation fields of RMC (an N2K variation can win in Signal K by source priority)
 #               $HCXDR PITCH / ROLL / YAW                               10 Hz
+#   spoofing  OSNMA (Galileo navigation message authentication, LC29H): the position from the
+#             authenticated satellites ($PQTMNMASTATUS) is compared with the normal (RTK) fix every
+#             second; a warning line + $GNTXT when they differ by more than OSNMA_MAX_DIFF_M for
+#             OSNMA_CONFIRM_S s, or when authentication is lost for OSNMA_LOST_S s
+#   time      ESP32 clock from NTP; the same UTC goes to the LC29H as OSNMA reference time
+#             ($PQTMNMATIMESYNC, needed after every LC29H start; OSNMA itself is switched on
+#             once with LC29H_ESP32-S3/osnma_setup.py)
 #
 # Wiring                       Mounting: sensor X towards the bow, Z up.
 #   Waveshare ESP32-S3-Zero-M (all on the soldered headers; GPIO21 = onboard RGB LED, not used)
@@ -71,6 +78,16 @@ SHOW_EPE = True                        # module's estimated position error ($PQT
 JAM_REPEAT_S = 10                      # repeat the warning while jammed
 JAM_CONFIRM_S = 3                      # warn only after a band reports jamming this many seconds
                                        # in a row (and "over" after as many ok reports)
+OSNMA_TIME = True                      # NTP time -> ESP32 clock + LC29H OSNMA reference time
+OSNMA_TIME_ACCURACY_S = 3              # error of the NTP time we report (below 15 s = fast MAC)
+OSNMA_RETRY_S = 60                     # no WiFi / NTP failed: try again after this long
+OSNMA_CHECK = True                     # spoofing check with the OSNMA-authenticated position
+OSNMA_MAX_DIFF_M = 50                  # normal fix this far from the authenticated one -> spoofing?
+                                       # (the authenticated fix uses only a few Galileo satellites,
+                                       #  no RTK: a few metres of difference are normal)
+OSNMA_CONFIRM_S = 5                    # ... for this many seconds in a row
+OSNMA_LOST_S = 60                      # warn when authentication (once reached) is lost this long
+OSNMA_FORWARD = False                  # also pass $GNAMC / $GNASA on (authenticated RMC / GSA)
 
 NTRIP_PROFILE = "auto"                 # RTK corrections: "auto" = by position (ntrip.choose():
                                        #   near Kadaster station <10 km, else SAPOS NI VRS in
@@ -82,6 +99,8 @@ NTRIP_GGA_EVERY_S = 10                 # position to the caster, only for VRS pr
 NTRIP_MAX_FAILURES = 10                # this many refused / unanswered requests in a row: NTRIP off
                                        # until the next start (no WiFi does not count)
 
+if OSNMA_FORWARD:
+    GNSS_FORWARD += ("AMC", "ASA")
 ESP32 = sys.platform == "esp32"
 # pins (ESP32: Waveshare ESP32-S3-Zero-M; the S3 has no GPIO22, GPIO21 is the RGB LED)
 I2C_SCL, I2C_SDA = (9, 8) if ESP32 else (5, 4)          # ESP8266: D1, D2
@@ -226,6 +245,35 @@ if JAM_DETECT:
     gnss.jam_confirm = JAM_CONFIRM_S
     say("Jamming detection: %s" % ("on" if gnss.enable_jamming_detection() else "NOT accepted by the module"))
 
+
+
+osnma_time_done = not OSNMA_TIME       # True once the LC29H answered (OK or ERROR)
+
+
+def osnma_time():
+    """NTP -> ESP32 clock (UTC) -> LC29H OSNMA reference time. Blocks up to ~2 s (DNS + NTP)."""
+    global osnma_time_done
+    if not WLAN.isconnected():
+        return
+    import ntptime
+    try:
+        ntptime.settime()
+    except OSError:
+        say("NTP failed - OSNMA reference time retry in %d s" % OSNMA_RETRY_S)
+        return
+    utc = time.gmtime()
+    ok, reply = gnss.osnma_time_sync(utc, accuracy_s=OSNMA_TIME_ACCURACY_S)
+    if reply is None:
+        say("OSNMA reference time: no answer from the LC29H, retry in %d s" % OSNMA_RETRY_S)
+        return
+    osnma_time_done = True
+    say("UTC %04d-%02d-%02d %02d:%02d:%02d from NTP; OSNMA reference time %s"
+        % (utc[:6] + ("accepted" if ok else "refused (%s) - OSNMA off?" % reply,)))
+
+
+if OSNMA_TIME:
+    osnma_time()
+
 ntrip_client = None
 ntrip_name = None                      # profile / mountpoint in use
 ntrip_off = False                      # switched off after NTRIP_MAX_FAILURES
@@ -363,6 +411,12 @@ def summary():
         s += " +-%.2f m" % max(gnss.err_lat, gnss.err_lon)
     if gnss.speed_kn is not None:
         s += " | SOG %.1f kn COG %03.0f" % (gnss.speed_kn, gnss.course or 0)
+    if OSNMA_CHECK:
+        s += " | osnma %s" % OSNMA_TEXT[osnma_state[0]]
+        if osnma_state[0] in (2, 4):
+            s += " %d gal" % gnss.nma_sats
+        if osnma_diff is not None:
+            s += " diff %.0f m" % osnma_diff
     if ntrip_client:
         s += " | ntrip %s %d B" % (ntrip_client.status, ntrip_client.bytes)
         if gnss.age is not None:
@@ -390,6 +444,62 @@ def jam_check(ms, state):
         if msg and nmea_out:
             nmea_out.send(nmea.sentence("GN", "TXT", ("01", "01", "02", msg)))
         state[0], state[1] = j, ms
+
+
+# OSNMA state: 0 no status from the LC29H (OSNMA off), 1 not authenticated (yet),
+# 2 authenticated, 3 authentication lost (warning), 4 position differs (spoofing warning)
+OSNMA_TEXT = ("?", "--", "ok", "LOST", "SPOOFING")
+osnma_state = [0, 0, 0, None, False]   # state, last warning ms, diff count, lost since, ever ok
+osnma_diff = None                      # metres between the normal and the authenticated fix
+
+
+def distance_m(lat1, lon1, lat2, lon2):
+    """Short distances: flat earth is accurate enough."""
+    dy = (lat2 - lat1) * 111195.0
+    dx = (lon2 - lon1) * 111195.0 * math.cos((lat1 + lat2) / 2 / R2D)
+    return math.sqrt(dx * dx + dy * dy)
+
+
+def osnma_check(ms):
+    """Once a second: compare the normal fix with the OSNMA-authenticated one, warn on changes."""
+    global osnma_diff
+    st = osnma_state
+    a = gnss.osnma()
+    osnma_diff = None
+    if a == 1 and gnss.fix and gnss.lat is not None and gnss.nma_lat is not None:
+        osnma_diff = distance_m(gnss.lat, gnss.lon, gnss.nma_lat, gnss.nma_lon)
+    st[2] = st[2] + 1 if osnma_diff is not None and osnma_diff > OSNMA_MAX_DIFF_M else 0
+    if a == 1:
+        st[3], st[4] = None, True
+    elif st[4] and gnss.fix:           # was authenticated, now not (or no status any more)
+        if st[3] is None:
+            st[3] = ms
+    else:
+        st[3] = None
+    if st[2] >= OSNMA_CONFIRM_S:
+        new = 4
+    elif st[3] is not None and time.ticks_diff(ms, st[3]) >= OSNMA_LOST_S * 1000:
+        new = 3
+    elif a == 1:
+        new = 2
+    else:
+        new = 0 if a is None and not st[4] else 1
+    msg = None
+    if new >= 3 and (new != st[0] or time.ticks_diff(ms, st[1]) >= JAM_REPEAT_S * 1000):
+        if new == 4:
+            msg = "GNSS SPOOFING? position %.0f m from the OSNMA-authenticated position" % osnma_diff
+        else:
+            msg = "GNSS OSNMA authentication lost for %d s" % (time.ticks_diff(ms, st[3]) // 1000)
+        say("!!! " + msg)
+        st[1] = ms
+    elif st[0] >= 3 and new < 3:
+        msg = "GNSS OSNMA check ok again" if new == 2 else "GNSS OSNMA warning over"
+        say(msg)
+    elif new == 2 and st[0] < 2:
+        say("GNSS position authenticated by OSNMA (%d Galileo satellites)" % gnss.nma_sats)
+    if msg and nmea_out:
+        nmea_out.send(nmea.sentence("GN", "TXT", ("01", "01", "02", msg)))
+    st[0] = new
 
 
 SK_ATTITUDE = ('{"updates":[{"values":[{"path":"navigation.attitude",'
@@ -427,7 +537,7 @@ def loop():
     t_nmea = t_print = t_gga = t_sk = time.ticks_ms()
     t_wmm = None
     t_sel = time.ticks_add(time.ticks_ms(), -NTRIP_SELECT_S * 1000)   # choose at once
-    t_wifi = time.ticks_ms()
+    t_wifi = t_osnma = t_osnma_chk = time.ticks_ms()
     wifi_up = WLAN.isconnected()
     global mem_errors, usb_nmea_on
     usb_nmea_on = USB_NMEA
@@ -452,6 +562,9 @@ def loop():
                 say("BNO085 calibration high -> saved")
             if JAM_DETECT:
                 jam_check(ms, jam_state)
+            if OSNMA_CHECK and time.ticks_diff(ms, t_osnma_chk) >= 1000:
+                t_osnma_chk = ms
+                osnma_check(ms)
             if (NTRIP_PROFILE == "auto" and not ntrip_off and gnss.fix and gnss.lat is not None
                     and time.ticks_diff(ms, t_sel) >= NTRIP_SELECT_S * 1000):
                 t_sel = ms
@@ -491,6 +604,9 @@ def loop():
             if time.ticks_diff(ms, t_wifi) >= WIFI_CHECK_S * 1000:
                 t_wifi = ms
                 wifi_up = wifi_check(wifi_up)
+            if not osnma_time_done and wifi_up and time.ticks_diff(ms, t_osnma) >= OSNMA_RETRY_S * 1000:
+                t_osnma = ms
+                osnma_time()
             if time.ticks_diff(ms, t_print) >= PRINT_EVERY_MS:
                 t_print = ms
                 gc.collect()                  # keep the heap tidy (avoids fragmentation)

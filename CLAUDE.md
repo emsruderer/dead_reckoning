@@ -29,6 +29,8 @@ paths still refer to the ESP8266 (D1 mini pins, `*_ESP8266/` folders).
 | `NAV_ESP32-S3/pc/deadreckoning_A.py` | PC: dead reckoning when GNSS is lost or jammed (LC29H on a serial port, heading from Signal K) |
 | `NAV_ESP32-S3/pc/text_listen.py` | PC: prints the text output in the terminal |
 | `BNO085_ESP32-S3/pc/nmea_listen.py` | PC: UDP NMEA listener with checksum check |
+| `LC29H_ESP32-S3/osnma_setup.py` | One-time OSNMA setup of the LC29H, run on the board with `mpremote run`; not uploaded |
+| `LC29H_ESP32-S3/pc/osnma_merkle.py` | PC: checks a GSC `OSNMA_MerkleTree_*.xml` (public key hashed up to the root), prints the values for `osnma_setup.py` |
 | `bno085_app.py`, `lc29h_app.py` | Standalone single-sensor apps, not uploaded by `upload_nav.sh` |
 | `.build/` | Old `.mpy` output (9 Dec) from the ESP8266 workflow; no script here uses it |
 
@@ -101,6 +103,13 @@ Module-level code initialises the hardware, then `loop()` polls everything witho
   hysteresis. Only VRS profiles (SAPOS) receive our position and only they use the login. They
   refuse requests without a position, so there are none without a fix. After `NTRIP_MAX_FAILURES`
   (10) failed requests in a row NTRIP stays off until the next start.
+- **Time / OSNMA**: at start (and every 60 s until the LC29H answers) NTP sets the ESP32 clock to UTC
+  and the same time goes to the LC29H as OSNMA reference time (`$PQTMNMATIMESYNC`), which the
+  module needs after every start. Blocks up to ~2 s. OSNMA itself is enabled once by `osnma_setup.py`.
+- **Spoofing (OSNMA)**: `osnma_check()` compares the normal fix with the position from authenticated
+  Galileo satellites (`$PQTMNMASTATUS`) once a second: more than `OSNMA_MAX_DIFF_M` (50 m) for 5 s ->
+  `GNSS SPOOFING?` warning; authentication lost for 60 s -> warning. Text + `$GNTXT`, like jamming.
+  Summary part `osnma ok|--|?|LOST|SPOOFING [n gal] [diff n m]` (`RE_OSNMA` in `nav_table.py`).
 - **Jamming**: a band changes state after 3 equal reports in a row; warnings go out as text and `$GNTXT`.
 - **Errors**: an exception inside `loop()` is written to `nav_error.txt` and the board resets after
   5 s. Errors during initialisation (sensor missing, bad settings) are not caught: no log
